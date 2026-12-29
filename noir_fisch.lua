@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://raw.githubusercontent.com/ahui933112-dev/NOIRHUB/refs/heads/main/NOIRHUB_Fisch.lua"))()
