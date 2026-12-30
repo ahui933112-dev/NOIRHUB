@@ -1261,6 +1261,7 @@ local function doShake()
 end
 
 local holding, lastBarX = false, nil
+local fishHistX, reactQueue = nil, {}
 local function setHold(down)
 	if holding == down or not VIM then return end
 	holding = down
@@ -1370,6 +1371,7 @@ local function reelObjectStep()
 			S.instantReel = false
 			Config.controls["Instant Reel"].set(false, true)
 			notify("Instant Reel ใช้ไม่ได้กับเกมเวอร์ชันนี้")
+			Config.lastErr = "EndMinigame: " .. tostring(err)
 			warn("[NOIR HUB] EndMinigame", err)
 		end
 	end
@@ -1386,7 +1388,7 @@ local function doReel(dt)
 	local pbar = bar and bar:FindFirstChild("playerbar")
 	if not fish or not pbar then
 		if not legitHolding then setHold(false) end
-		lastBarX = nil
+		lastBarX, fishHistX, reactQueue = nil, nil, {}
 		return
 	end
 	wasReeling, lastActivity, reelEngine = true, tick(), "GUI สำรอง"
@@ -1395,8 +1397,23 @@ local function doReel(dt)
 	local fishX = fish.AbsolutePosition.X + fish.AbsoluteSize.X / 2
 	local vel = (lastBarX and dt > 0) and (barX - lastBarX) / dt or 0
 	lastBarX = barX
-	if S.mode ~= "safe" or tick() >= (Config.nextReact or 0) then
-		Config.nextReact = tick() + math.random(8, 18) / 100 -- เวลาตอบสนองแบบคน
+	if S.mode == "safe" then
+		-- ตามตำแหน่งปลาแบบต่อเนื่องทุกเฟรม (ไม่ข้ามเฟรมแบบเดิม) แล้วค่อยหน่วงคำสั่งออก
+		-- ให้เหมือนเวลาปฏิกิริยาคนจริง แทนที่จะข้ามการอ่านตำแหน่งไปเฉย ๆ
+		local now = tick()
+		local fishVel = (fishHistX and dt > 0) and (fishX - fishHistX) / dt or 0
+		fishHistX = fishX
+		local lead = fishX + fishVel * 0.05 -- ทำนายล่วงหน้าสั้น ๆ ชดเชยดีเลย์ของคำสั่ง
+		table.insert(reactQueue, {t = now, want = lead - barX > 0})
+		if now >= (Config.nextJitter or 0) then
+			Config.reactDelay = math.random(70, 130) / 1000
+			Config.nextJitter = now + math.random(2, 5)
+		end
+		local delay = Config.reactDelay or 0.1
+		while #reactQueue > 0 and now - reactQueue[1].t >= delay do
+			setHold(table.remove(reactQueue, 1).want)
+		end
+	else
 		setHold(fishX - (barX + vel * 0.12) > 0)
 	end
 	if S.snapReel then
@@ -1867,9 +1884,137 @@ do
 	end
 end
 
+------------------------------------------------------------ Debug ละเอียด
+function Config.deepProbe(out)
+	local function add(t) table.insert(out, t) end
+	local function safe(f, ...)
+		local ok, v = pcall(f, ...)
+		return ok and v or ("ERR " .. tostring(v))
+	end
+	local function val(v)
+		if typeof(v) == "Instance" then return v:GetFullName() end
+		return tostring(v)
+	end
+
+	add("=== ENV ===")
+	add("script_version 1.0.2 | time " .. os.date("!%Y-%m-%d %H:%M:%S UTC"))
+	add("PlaceId " .. game.PlaceId .. " | PlaceVersion " .. tostring(game.PlaceVersion) .. " | JobId " .. tostring(game.JobId))
+	add("executor " .. tostring(identifyexecutor and safe(identifyexecutor) or "unknown"))
+	local caps = {"writefile", "readfile", "isfile", "setclipboard", "toclipboard", "firesignal", "getconnections",
+		"hookmetamethod", "getgc", "fireclickdetector", "firetouchinterest", "mouse1click", "queue_on_teleport", "request", "http_request"}
+	local have = {}
+	for _, n in ipairs(caps) do
+		local okf, f = pcall(function() return (getgenv and getgenv() or getfenv())[n] end)
+		f = okf and f
+		table.insert(have, n .. "=" .. (f and "yes" or "no"))
+	end
+	add("caps " .. table.concat(have, " "))
+	add("VirtualInputManager " .. tostring(pcall(function() return game:GetService("VirtualInputManager") end)))
+
+	add("=== SCRIPT STATE ===")
+	add("alive " .. tostring(alive) .. " | mode " .. tostring(S.mode) .. " | catches " .. catches)
+	add("reelEngine " .. tostring(reelEngine) .. " | holding " .. tostring(holding) .. " | casting " .. tostring(casting) .. " | legitHolding " .. tostring(legitHolding))
+	add("renderstep heartbeat age " .. (Config.hb and string.format("%.2fs", tick() - Config.hb) or "never") .. " | last dt " .. tostring(Config.lastDt))
+	add("last error: " .. tostring(Config.lastErr or "none"))
+	add("teleportBuilt " .. tostring(Config.teleportBuilt) .. " | tpToken " .. tostring(Config.tpToken))
+
+	add("=== SETTINGS (S) ===")
+	local keys = {}
+	for k in pairs(S) do table.insert(keys, k) end
+	table.sort(keys)
+	for _, k in ipairs(keys) do
+		local v = S[k]
+		if (tostring(k):lower():find("url") or tostring(k):lower():find("hook")) and type(v) == "string" then
+			v = (v == "" or v == false) and "(empty)" or "(set, hidden)"
+		end
+		add("S." .. k .. " = " .. tostring(v))
+	end
+	add("=== UI CONTROLS ===")
+	local ckeys = {}
+	for k in pairs(Config.controls) do table.insert(ckeys, k) end
+	table.sort(ckeys)
+	for _, k in ipairs(ckeys) do
+		local ok, v = pcall(Config.controls[k].get)
+		add("ctrl " .. k .. " = " .. (ok and tostring(v) or "ERR"))
+	end
+
+	add("=== PERFORMANCE ===")
+	add("ping " .. tostring(safe(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValueString() end)))
+	add("memory MB " .. tostring(safe(function() return math.floor(Stats:GetTotalMemoryUsageMb()) end)))
+	add("physicsFPS " .. tostring(safe(function() return math.floor(workspace:GetRealPhysicsFPS()) end)))
+	add("instances in PlayerGui " .. tostring(safe(function() return #LP.PlayerGui:GetDescendants() end)))
+
+	add("=== CHARACTER ===")
+	local c, hum, root = getChar(), getHum(), getRoot()
+	if not c then
+		add("no character")
+	else
+		if hum then
+			add(string.format("humanoid hp %.0f/%.0f state %s walk %s jump %s sit %s platformStand %s",
+				hum.Health, hum.MaxHealth, tostring(hum:GetState()), tostring(hum.WalkSpeed),
+				tostring(hum.JumpPower), tostring(hum.Sit), tostring(hum.PlatformStand)))
+		end
+		if root then
+			local p, v = root.Position, root.AssemblyLinearVelocity
+			add(string.format("root pos %.1f %.1f %.1f | vel %.1f %.1f %.1f | anchored %s", p.X, p.Y, p.Z, v.X, v.Y, v.Z, tostring(root.Anchored)))
+		end
+		local kids = {}
+		for _, ch in ipairs(c:GetChildren()) do table.insert(kids, ch.ClassName .. ":" .. ch.Name) end
+		add("char children: " .. table.concat(kids, ", "))
+		for _, inst in ipairs({c, hum, LP}) do
+			if inst then
+				for k, v in pairs(inst:GetAttributes()) do add("ATTR " .. inst.ClassName .. "." .. k .. " = " .. val(v)) end
+			end
+		end
+	end
+	local rod = equippedRod()
+	add("equipped rod " .. tostring(rod and rod.Name or "none") .. " | fishing " .. tostring(rod and isFishing(rod) or false))
+	local bp = LP:FindFirstChildOfClass("Backpack")
+	local tools = {}
+	for _, t in ipairs(bp and bp:GetChildren() or {}) do table.insert(tools, t.Name) end
+	add("backpack (" .. #tools .. "): " .. table.concat(tools, ", "))
+	local ls = LP:FindFirstChild("leaderstats")
+	for _, v in ipairs(ls and ls:GetChildren() or {}) do add("leaderstat " .. v.Name .. " = " .. val(v.Value)) end
+
+	add("=== PLAYERGUI TOP LEVEL ===")
+	for _, g in ipairs(LP.PlayerGui:GetChildren()) do
+		local st = g:IsA("ScreenGui") and ("enabled=" .. tostring(g.Enabled)) or ""
+		add(g.ClassName .. " " .. g.Name .. " " .. st .. " children=" .. #g:GetChildren())
+	end
+	add("reelGui " .. tostring(reelGui() ~= nil) .. " | shakeGui " .. tostring(shakeGui() ~= nil))
+
+	add("=== WORLD ===")
+	add("workspace children " .. #workspace:GetChildren())
+	local z = workspace:FindFirstChild("zones")
+	z = z and z:FindFirstChild("fishing")
+	add("fishing zones " .. tostring(z and #z:GetChildren() or "none"))
+	add("camera FOV " .. tostring(workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView))
+	add("lighting shadows " .. tostring(Lighting.GlobalShadows) .. " | clock " .. tostring(Lighting.ClockTime))
+
+	add("=== CONSOLE (ล่าสุด error/warning + NOIR) ===")
+	local hist = safe(function() return game:GetService("LogService"):GetLogHistory() end)
+	if type(hist) == "table" then
+		local shown = 0
+		for i = #hist, 1, -1 do
+			local e = hist[i]
+			if shown >= 60 then break end
+			if e.messageType == Enum.MessageType.MessageError or e.messageType == Enum.MessageType.MessageWarning
+				or tostring(e.message):find("NOIR") then
+				shown += 1
+				add("[" .. e.messageType.Name:gsub("Message", "") .. "] " .. tostring(e.message):sub(1, 300))
+			end
+		end
+		if shown == 0 then add("(ไม่มี)") end
+	else
+		add(tostring(hist))
+	end
+end
+
 ------------------------------------------------------------ Debug
 local function probeReport()
 	local out = {"NOIR HUB PROBE " .. tostring(game.PlaceId)}
+	local okDeep, errDeep = pcall(Config.deepProbe, out)
+	if not okDeep then table.insert(out, "deepProbe FAILED: " .. tostring(errDeep)) end
 	local function tree(inst, depth)
 		if depth > 4 or #out > 600 then return end
 		local extra = ""
@@ -1893,8 +2038,37 @@ local function probeReport()
 	end)
 	table.insert(out, "--- REEL OBJECT ---")
 	table.insert(out, reelInfo)
-	table.insert(out, "--- OXYGEN / TOTEM / QUEST ---")
-	for _, d in ipairs(getChar() and getChar():GetDescendants() or {}) do
+	table.insert(out, "--- OXYGEN ---")
+	local c, hum = getChar(), getHum()
+	for _, inst in ipairs({c, hum, LP}) do
+		if inst then
+			for k, v in pairs(inst:GetAttributes()) do
+				if tostring(k):lower():find("ox") or tostring(k):lower():find("air") or tostring(k):lower():find("breath") then
+					table.insert(out, "ATTR " .. inst:GetFullName() .. "." .. k .. " = " .. tostring(v))
+				end
+			end
+		end
+	end
+	local ls = LP:FindFirstChild("leaderstats")
+	for _, v in ipairs(ls and ls:GetChildren() or {}) do
+		if v.Name:lower():find("ox") or v.Name:lower():find("air") or v.Name:lower():find("breath") then
+			table.insert(out, "LEADERSTAT " .. v.Name .. " = " .. tostring(v.Value))
+		end
+	end
+	local gcount = 0
+	for _, d in ipairs(pg and pg:GetDescendants() or {}) do
+		if gcount < 60 then
+			local n = d.Name:lower()
+			if n:find("ox") or n:find("air") or n:find("breath") or n:find("lung") then
+				gcount += 1
+				table.insert(out, "GUI " .. d.ClassName .. " " .. d:GetFullName()
+					.. (d:IsA("TextLabel") and (" = " .. d.Text) or "")
+					.. (d:IsA("Frame") and (" vis=" .. tostring(d.Visible)) or ""))
+			end
+		end
+	end
+	table.insert(out, "--- TOTEM / QUEST ---")
+	for _, d in ipairs(c and c:GetDescendants() or {}) do
 		if d:IsA("LuaSourceContainer") then table.insert(out, "SCRIPT " .. d.Name) end
 	end
 	local bp = LP:FindFirstChildOfClass("Backpack")
@@ -1909,6 +2083,8 @@ local function probeReport()
 		end
 	end
 	local text = table.concat(out, "\n")
+	text = text:gsub((LP.Name:gsub("%p", "%%%0")), "<you>")
+	if #text > 90000 then text = text:sub(1, 90000) .. "\n...ตัดท้าย (ยาวเกิน)" end
 	if writefile then pcall(writefile, "noirhub_probe.txt", text) end
 	if setclipboard then pcall(setclipboard, text) end
 	notify(setclipboard and "คัดลอกข้อมูลแล้ว ส่งกลับมาได้เลย" or (writefile and "บันทึกเป็น noirhub_probe.txt แล้ว" or "ตัวรันคัดลอกไม่ได้"))
@@ -1916,6 +2092,7 @@ end
 
 ------------------------------------------------------------ ลูปหลัก
 bind(RunService.RenderStepped, function(dt)
+	Config.hb, Config.lastDt = tick(), dt
 	doReel(dt)
 	if S.autoShake then doShake() end
 	if S.fly then flyStep() end
@@ -2050,7 +2227,7 @@ task.spawn(function()
 			end
 			lightingStep()
 		end)
-		if not ok then warn("[NOIR HUB]", err) end
+		if not ok then Config.lastErr = "mainloop: " .. tostring(err) warn("[NOIR HUB]", err) end
 	end
 end)
 
@@ -2348,7 +2525,7 @@ function Config.extras(page)
 			equipRod()
 		end)
 		Config.totemBusy = false
-		if ok then notify("สั่งใช้โทเท็มแล้ว") else warn("[NOIR HUB] totem", err) end
+		if ok then notify("สั่งใช้โทเท็มแล้ว") else Config.lastErr = "totem: " .. tostring(err) warn("[NOIR HUB] totem", err) end
 		return true
 	end
 
@@ -2393,7 +2570,7 @@ function Config.extras(page)
 					claimStep()
 				end
 			end)
-			if not ok then warn("[NOIR HUB]", err) end
+			if not ok then Config.lastErr = "extras: " .. tostring(err) warn("[NOIR HUB]", err) end
 		end
 	end)
 end
